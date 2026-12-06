@@ -9,6 +9,11 @@ name: Build feature branch image (CBO)
 # only pushes branch and sha tags, e.g.
 #   ghcr.io/<owner>/<repo>:feature-prompt-guardian
 #   ghcr.io/<owner>/<repo>:sha-4354a88
+#
+# After the e2e checks pass it also exports the image with `docker save` and
+# publishes it as a rolling pre-release tagged after the branch (e.g.
+# `feature-prompt-guardian`), so the image can be downloaded from a browser
+# and loaded with `docker load` on machines that cannot reach GHCR.
 
 on:
   push:
@@ -44,7 +49,7 @@ jobs:
     needs: guardian-tests
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write # create/update the branch's download pre-release
       packages: write
 
     steps:
@@ -102,6 +107,119 @@ jobs:
           docker run --rm -e PYTHONIOENCODING=utf-8 -e WEBUI_SECRET_KEY="e2e-$(openssl rand -hex 16)" \
             "$IMAGE" python /app/backend/cbo_e2e.py
 
+      - name: Export image to a compressed archive
+        id: export
+        run: |
+          SHORT_SHA="$(echo '${{ github.sha }}' | cut -c1-7)"
+          # Same slug docker/metadata-action uses for the branch tag.
+          SLUG="$(echo '${{ github.ref_name }}' | sed 's#[^A-Za-z0-9._-]#-#g')"
+          SHA_IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${SHORT_SHA}"
+          BRANCH_IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${SLUG}"
+          ARCHIVE="cbo-open-webui-${SLUG}.tar.gz"
+
+          # Already pulled by the e2e step; tag it so the archive carries both
+          # names and `docker load` restores the branch tag as well.
+          docker tag "$SHA_IMAGE" "$BRANCH_IMAGE"
+
+          sudo apt-get install -y pigz >/dev/null
+          mkdir -p dist
+          docker save "$BRANCH_IMAGE" "$SHA_IMAGE" | pigz > "dist/$ARCHIVE"
+          docker image rm "$BRANCH_IMAGE" >/dev/null || true
+
+          # GitHub release assets must be under 2 GiB; split larger archives.
+          SIZE=$(stat -c %s "dist/$ARCHIVE")
+          cd dist
+          if [ "$SIZE" -ge $((1900 * 1024 * 1024)) ]; then
+            sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+            split -b 1900M -d -a 2 "$ARCHIVE" "$ARCHIVE.part"
+            rm "$ARCHIVE"
+            SPLIT=true
+          else
+            sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+            SPLIT=false
+          fi
+          ls -lh
+
+          {
+            echo "slug=$SLUG"
+            echo "short_sha=$SHORT_SHA"
+            echo "archive=$ARCHIVE"
+            echo "split=$SPLIT"
+            echo "branch_image=$BRANCH_IMAGE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish archive as a rolling pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.export.outputs.slug }}
+          ARCHIVE: ${{ steps.export.outputs.archive }}
+          SPLIT: ${{ steps.export.outputs.split }}
+          SHORT_SHA: ${{ steps.export.outputs.short_sha }}
+          BRANCH_IMAGE: ${{ steps.export.outputs.branch_image }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          BASE="https://github.com/$REPO/releases/download/$TAG"
+          {
+            echo "### CBO AI feature build: \`$BRANCH\` @ \`$SHORT_SHA\`"
+            echo
+            echo "Full image built from source, including the feature code, after unit and e2e checks passed."
+            echo "This pre-release is replaced on every push to \`$BRANCH\`."
+            echo
+            echo "- **Registry image**: \`$BRANCH_IMAGE\`"
+            echo "- **Commit**: $GITHUB_SERVER_URL/$REPO/commit/$GITHUB_SHA"
+            echo
+            if [ "$SPLIT" = "true" ]; then
+              echo "The archive is over 2 GiB, so it is split into parts. Download **every** \`$ARCHIVE.partNN\` file and the \`.sha256\`, then join them:"
+              echo
+              echo "**Windows (PowerShell)**"
+              echo '```powershell'
+              echo "cmd /c copy /b $ARCHIVE.part* $ARCHIVE"
+              echo "(Get-FileHash $ARCHIVE -Algorithm SHA256).Hash   # compare with the .sha256 file"
+              echo "docker load -i $ARCHIVE"
+              echo '```'
+              echo
+              echo "**Linux / macOS**"
+              echo '```bash'
+              echo "cat $ARCHIVE.part* > $ARCHIVE"
+              echo "sha256sum -c $ARCHIVE.sha256"
+              echo "docker load -i $ARCHIVE"
+              echo '```'
+            else
+              echo "**Windows (PowerShell)**"
+              echo '```powershell'
+              echo "curl.exe -L -O $BASE/$ARCHIVE"
+              echo "(Get-FileHash $ARCHIVE -Algorithm SHA256).Hash   # compare with the .sha256 file"
+              echo "docker load -i $ARCHIVE"
+              echo '```'
+              echo
+              echo "**Linux / macOS**"
+              echo '```bash'
+              echo "curl -L -O $BASE/$ARCHIVE"
+              echo "curl -L -O $BASE/$ARCHIVE.sha256"
+              echo "sha256sum -c $ARCHIVE.sha256"
+              echo "docker load -i $ARCHIVE"
+              echo '```'
+            fi
+            echo
+            echo "Then run it:"
+            echo '```bash'
+            echo "docker run -d --name cbo-guardian -p 3000:8080 -v cbo-guardian-data:/app/backend/data $BRANCH_IMAGE"
+            echo '```'
+          } > release-notes.md
+
+          # Recreate the release so its tag moves to this commit.
+          gh release delete "$TAG" --cleanup-tag --yes 2>/dev/null || true
+          gh release create "$TAG" dist/* \
+            --target "$GITHUB_SHA" \
+            --title "CBO AI feature build: $BRANCH ($SHORT_SHA)" \
+            --notes-file release-notes.md \
+            --prerelease \
+            --latest=false
+
+          echo "DOWNLOAD_URL=$GITHUB_SERVER_URL/$REPO/releases/tag/$TAG" >> "$GITHUB_ENV"
+
       - name: Summary
         run: |
           {
@@ -116,4 +234,6 @@ jobs:
             echo '```bash'
             echo "docker run -d --name cbo-guardian -p 3000:8080 -v cbo-guardian-data:/app/backend/data ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-$(echo '${{ github.sha }}' | cut -c1-7)"
             echo '```'
+            echo
+            echo "Downloadable archive (for \`docker load\`): $DOWNLOAD_URL"
           } >> "$GITHUB_STEP_SUMMARY"
